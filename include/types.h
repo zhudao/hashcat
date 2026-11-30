@@ -466,6 +466,7 @@ typedef enum kern_run
   KERN_RUN_AUX4   = 7004,
   KERN_RUN_AUX5   = 7005,
   KERN_RUN_AUX6   = 7006,
+  KERN_RUN_AUX7   = 7007,
 
 } kern_run_t;
 
@@ -519,6 +520,7 @@ typedef enum hc_dev_kern
   HC_DEV_KERN_AUX4,
   HC_DEV_KERN_AUX5,
   HC_DEV_KERN_AUX6,
+  HC_DEV_KERN_AUX7,
   HC_DEV_KERN_1R,
   HC_DEV_KERN_2R,
   HC_DEV_KERN_3R,
@@ -564,12 +566,13 @@ typedef enum hc_dev_kern
 #define KERN_BIT_AUX4           (1ULL << HC_DEV_KERN_AUX4)
 #define KERN_BIT_AUX5           (1ULL << HC_DEV_KERN_AUX5)
 #define KERN_BIT_AUX6           (1ULL << HC_DEV_KERN_AUX6)
+#define KERN_BIT_AUX7           (1ULL << HC_DEV_KERN_AUX7)
 
 // How many auxiliary slots exist, so the setup and the run walk them instead of naming each one.
-// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, a line in the
-// aux_kern_run tables in backend.c and selftest.c, and this count.
+// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, this count,
+// and the four lines in backend.c and selftest.c that the comment above aux_kern_run names.
 
-#define AUX_KERNEL_CNT 6
+#define AUX_KERNEL_CNT 7
 
 // The programs a device builds. The hashing kernels come out of the main one, the utility kernels
 // out of the shared one, and the mask processor and the amplifier each have their own. A program is
@@ -3927,6 +3930,8 @@ typedef u128 (*GENERIC_GLOBAL_KEYSPACE_U128) (generic_global_ctx_t *, generic_th
 typedef bool (*GENERIC_THREAD_SEEK_U128)     (generic_global_ctx_t *, generic_thread_ctx_t *, const u128);
 typedef int  (*GENERIC_GLOBAL_EXPLAIN_U128)  (generic_global_ctx_t *, const pcfg_cell_t *, const u32 *, const u8 *, const int, const u32, const u128, char *, const int);
 
+typedef u128 (*GENERIC_GLOBAL_DEV_CANDS)     (generic_global_ctx_t *, const u128);
+
 // What a live feed instance is for. A run can hold one of each, and that is what lets -a 1 be
 // expressed without a second reader: its amplifier is a wordlist too, so the number of amplifier
 // words is a feed's keyspace like any other.
@@ -3997,6 +4002,11 @@ typedef struct generic_ctx
   GENERIC_GLOBAL_DEV_INIT  global_dev_init;
   GENERIC_THREAD_NEXT_DEV  thread_next_dev;
   GENERIC_GLOBAL_EXPLAIN   global_explain;
+
+  // Optional even for a device engine feed, and NULL where the feed does not export it. See
+  // global_dev_cands () in feed.h.
+
+  GENERIC_GLOBAL_DEV_CANDS global_dev_cands;
 
   // The 128-bit forms of global_keyspace (), thread_seek () and global_explain (). A feed that exports
   // the first two has u128_enable set, is driven through these instead, and has no u64 forms loaded.
