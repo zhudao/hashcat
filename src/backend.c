@@ -15619,6 +15619,33 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       }
     }
 
+    // What the fixed buffers will come to, for a module that sizes its launch in the tuning-db block
+    // below. See the comment on size_fixed_pre in include/types.h for why this is summed twice and
+    // where the two can differ.
+
+    {
+      const u32 aligned_rules_pre = MAX (MAX (straight_ctx->kernel_rules_cnt, hashconfig->kernel_loops_min), KERNEL_RULES);
+
+      const bool css_in_use_pre = (user_options_extra->attack_kern != ATTACK_KERN_STRAIGHT) ? true : false;
+
+      const u32 markov_css_cnt_pre = (mask_ctx->enabled == true) ? mask_ctx->sp_pw_max_used * CHARSIZ : 0;
+
+      device_param->size_fixed_pre
+        = (bitmap_ctx->bitmap_size * 8)
+        + ((u64) hashes->digests_cnt * sizeof (plain_t))
+        + ((u64) hashes->digests_cnt * (u64) hashconfig->dgst_size)
+        + ((u64) hashes->digests_cnt * sizeof (u32))
+        + ((u64) hashes->salts_cnt   * sizeof (salt_t))
+        + ((u64) hashes->digests_cnt * hashconfig->esalt_size)
+        + sizeof (u32)
+        + ((u64) aligned_rules_pre * sizeof (kernel_rule_t))
+        + ((u64) KERNEL_RULES      * sizeof (kernel_rule_t))
+        + ((css_in_use_pre == true) ? SP_PW_MAX * sizeof (cs_t) : 4)
+        + (((css_in_use_pre == true) && (markov_css_cnt_pre > 0)) ? markov_css_cnt_pre * sizeof (cs_t) : 4)
+        + (32 * sizeof (bs_word_t))
+        + sizeof (kernel_param_t);
+    }
+
     /**
      * tuning db
      */
@@ -16383,6 +16410,29 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->size_st_digests = size_st_digests;
     device_param->size_st_salts   = size_st_salts;
     device_param->size_st_esalts  = size_st_esalts;
+
+    // A module that fits its own buffer to the device memory has to know what is already spoken for,
+    // or both sizings claim the same memory and the fixed total below goes past the card. size_sweep
+    // is left out rather than moved up, because it is a few bytes per salt and it is sized where the
+    // hashlist buffers are.
+
+    device_param->size_fixed
+      = (bitmap_ctx->bitmap_size * 8)
+      + size_plains
+      + size_digests
+      + size_shown
+      + size_salts
+      + size_results
+      + size_st_digests
+      + size_st_salts
+      + size_st_esalts
+      + size_esalts
+      + size_markov_css
+      + size_root_css
+      + size_rules
+      + size_rules_c
+      + size_tm
+      + size_kernel_params;
 
     // extra buffer
 
@@ -17241,34 +17291,12 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
      */
 
     const u64 size_total_fixed
-      = bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + bitmap_ctx->bitmap_size
-      + size_plains
-      + size_digests
-      + size_shown
-      + size_salts
+      = device_param->size_fixed
       + size_sweep
-      + size_results
       + size_extra_buffer1
       + size_extra_buffer2
       + size_extra_buffer3
-      + size_extra_buffer4
-      + size_st_digests
-      + size_st_salts
-      + size_st_esalts
-      + size_esalts
-      + size_markov_css
-      + size_root_css
-      + size_rules
-      + size_rules_c
-      + size_tm
-      + size_kernel_params;
+      + size_extra_buffer4;
 
     if (size_total_fixed > device_param->device_available_mem)
     {
