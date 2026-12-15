@@ -23,6 +23,7 @@
 #include "convert.h"
 #include "user_options.h"
 #include "bridges.h"
+#include "mpsp.h"
 
 #ifdef WITH_BRAIN
 #include "brain.h"
@@ -360,16 +361,15 @@ static void fill_slow_from (pw_batch_t *batch, pw_runs_t *runs_pre, const bool s
 // Whether fill_slow () takes another round. A round refetches what the one before rejected, which
 // is no more than the free slots, so a batch cannot overflow.
 //
-// Under the brain a high overlap rejects most of every round, and stopping at half left the batch only
-// just over half full. Past that point a round is one more brain round trip, which costs the device
-// nothing while it is still busy with the batch before. So the batch keeps filling until it is full or
-// the device asks for it. Without a producer thread the device is always the one waiting.
+// A round can be mostly rejects: the brain finds candidates it has seen, a producer refuses some, and
+// rules push others past the length range of the hash-mode. Stopping at half left the batch only just
+// over half full. Past that point a round costs the device nothing while it is still busy with the
+// batch before. So the batch keeps filling until it is full or the device asks for it. Without a
+// producer thread the device is always the one waiting.
 
-static bool fill_slow_more (const pw_pipe_t *pipe, const bool stage, const u64 pre_rejects, const u64 pre_rejects_ignore)
+static bool fill_slow_more (const pw_pipe_t *pipe, const u64 pre_rejects, const u64 pre_rejects_ignore)
 {
   if (pre_rejects > pre_rejects_ignore) return true;
-
-  if (stage == false) return false;
 
   if (pre_rejects == 0) return false;
 
@@ -390,6 +390,8 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
   MAYBE_UNUSED user_options_t *user_options = hashcat_ctx->user_options;
 
   slow_fill_state_t *sc = (slow_fill_state_t *) state;
+
+  const mask_reject_t *mask_reject = hashcat_ctx->mask_reject;
 
   // pws_pre holds a batch's candidates so the brain can reject some of them once the whole batch has
   // been hashed, which it cannot know while the batch is still being built. Without the brain nothing
@@ -426,13 +428,15 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
   runs_pre.cnt = 0;
   runs_pre.max = 0;
 
-  while (fill_slow_more (sc->pipe, stage, pre_rejects, pre_rejects_ignore) == true)
+  while (fill_slow_more (sc->pipe, pre_rejects, pre_rejects_ignore) == true)
   {
     u64 words_extra_total = 0;
 
     u64 words_extra = pre_rejects;
 
     pre_rejects = 0;
+
+    u64 mask_rejects = 0;
 
     #ifdef WITH_BRAIN
     u64 brain_rejects_attacks = 0;
@@ -547,6 +551,20 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
 
             continue;
           }
+        }
+
+        // Dropped before the brain hashes it, so a candidate a finished mask attack already tried
+        // costs neither a device slot nor a brain entry.
+
+        if ((mask_reject->enabled == true) && (mask_reject_match (mask_reject, sc->out_buf, sc->out_len[0]) == true))
+        {
+          pre_rejects++;
+
+          mask_rejects++;
+
+          fill_slow_from (batch, &runs_pre, stage, device_param->pws_pre_cnt, i + 1);
+
+          continue;
         }
 
         #ifdef WITH_BRAIN
@@ -677,6 +695,8 @@ static int fill_slow (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_para
       status_ctx->brain_rejects_attacks += brain_rejects_attacks;
       status_ctx->brain_rejects_hashes  += brain_rejects_hashes;
       #endif
+
+      status_ctx->mask_rejects += mask_rejects;
 
       hc_thread_mutex_unlock (status_ctx->mux_counter);
     }
