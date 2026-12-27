@@ -383,6 +383,21 @@ void *hc_dev_kern_arg_pool (hc_device_param_t *device_param, const u32 i)
   return &device_param->d_pcfg_pool[i];
 }
 
+// Bind a buffer to an argument of an OpenCL kernel. A buffer the attack does not need is never created, so
+// its handle is empty. OpenCL allows an empty handle here, clvk refuses it. The kernel does not touch such
+// an argument, so it gets a buffer that always exists instead.
+
+static int opencl_set_kernel_arg_buf (hashcat_ctx_t *hashcat_ctx, const hc_device_param_t *device_param, cl_kernel kernel, const u32 idx, const void *arg)
+{
+  const cl_mem *mem = (const cl_mem *) arg;
+
+  if (*mem == NULL) mem = &device_param->d_buf[HC_DEV_BUF_KERNEL_PARAM].opencl;
+
+  const int rc = hc_clSetKernelArg (hashcat_ctx, kernel, idx, sizeof (cl_mem), mem);
+
+  return rc;
+}
+
 // The queue a launch is put on and the events that time it. Metal and OpenCL create neither: a
 // Metal command queue comes with the device and an OpenCL event comes out of the enqueue call.
 //
@@ -2827,7 +2842,7 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
         CALL_HOOK12
         COPY_HOOK_DATA_TO_DEVICE
         SALT_REPEATS (default 1):
-          RUN_PREPARE
+          RUN_PREPARE (in several launches with OPTS_TYPE_LOOP_PREPARE_CHUNKED)
           ITER_REPEATS:
             RUN_LOOP
             RUN_EXTENTED
@@ -2839,7 +2854,7 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
           COPY_HOOK_DATA_TO_DEVICE
         RUN_INIT2
         SALT_REPEATS (default 1):
-          RUN_PREPARE2
+          RUN_PREPARE2 (the same)
           ITER2_REPEATS:
             RUN_LOOP2
           COPY_BRIDGE_MATERIAL_TO_HOST
@@ -2934,7 +2949,7 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
 
         if (hashconfig->kern_bits & KERN_BIT_LOOP_PREPARE)
         {
-          if (run_kernel (hashcat_ctx, device_param, KERN_RUN_2P, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
+          if (run_kernel_loop_prepare (hashcat_ctx, device_param, KERN_RUN_2P, pws_pos, pws_cnt, hashes->salts_buf[salt_pos].salt_iter, device_param->kernel_loops, is_autotune) == -1) return -1;
         }
 
         if (true)
@@ -3074,7 +3089,7 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
 
         if (hashconfig->kern_bits & KERN_BIT_LOOP2_PREPARE)
         {
-          if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP2P, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
+          if (run_kernel_loop_prepare (hashcat_ctx, device_param, KERN_RUN_LOOP2P, pws_pos, pws_cnt, hashes->salts_buf[salt_pos].salt_iter2, device_param->kernel_loops, is_autotune) == -1) return -1;
         }
 
         if (hashconfig->kern_bits & KERN_BIT_LOOP2)
@@ -3155,7 +3170,7 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
 
         if (hashconfig->kern_bits & KERN_BIT_LOOP3_PREPARE)
         {
-          if (run_kernel (hashcat_ctx, device_param, KERN_RUN_LOOP3P, pws_pos, pws_cnt, false, 0, is_autotune) == -1) return -1;
+          if (run_kernel_loop_prepare (hashcat_ctx, device_param, KERN_RUN_LOOP3P, pws_pos, pws_cnt, hashes->salts_buf[salt_pos].salt_iter3, device_param->kernel_loops, is_autotune) == -1) return -1;
         }
 
         if (hashconfig->kern_bits & KERN_BIT_LOOP3)
@@ -4569,9 +4584,10 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     device_param->exec_us_prev_shape[slot] = exec_shape;
   }
 
-  // Only the loop launches of a slow hash run loop_cnt loops. A fast hash kernel ignores loop_cnt, which
-  // keeps whatever autotune left in it. A slow hash launch that passes no event_update is not a loop
-  // launch either. Every other launch therefore counts as having none.
+  // Only the launches of a slow hash that pass event_update count their loop_cnt loops, and those are
+  // the loop kernels of an attack. A fast hash kernel ignores loop_cnt, which keeps whatever autotune
+  // left in it. Every other launch counts as having none. That includes the launches a loop_prepare
+  // kernel is split into, which are all the same size but for a shorter last one.
 
   const bool has_loops = (event_update != 0) && (hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL);
 
@@ -5071,7 +5087,7 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
 
     for (u32 i = 0; i <= kernel_params_max; i++)
     {
-      if (hc_clSetKernelArg (hashcat_ctx, opencl_kernel, i, sizeof (cl_mem), device_param->kernel_params[i]) == -1) return -1;
+      if (opencl_set_kernel_arg_buf (hashcat_ctx, device_param, opencl_kernel, i, device_param->kernel_params[i]) == -1) return -1;
     }
 
     // A CPU device has no idle device to wait for.
@@ -5244,6 +5260,41 @@ int run_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, con
     }
 
     if (hc_clReleaseEvent (hashcat_ctx, opencl_event) == -1) return -1;
+  }
+
+  return 0;
+}
+
+// Runs a loop_prepare kernel. It gets one launch for all of its iterations, unless the mode sets
+// OPTS_TYPE_LOOP_PREPARE_CHUNKED. Then it is split into launches of loop_step, like the loop kernel
+// after it. The scrypt modes set it, except hash-mode 9300 with its fixed N, because their kernel fills
+// V, and at a high N one launch for that runs past the time a display driver's watchdog allows.
+//
+// A quit does not end the split early. The self-test runs through here too and needs all of V, and
+// the wait is the one a single launch would cost.
+
+int run_kernel_loop_prepare (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 kern_run, const u64 pws_pos, const u64 num, const u32 iter, const u32 loop_step, const bool is_autotune)
+{
+  const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
+
+  if (((hashconfig->opts_type & OPTS_TYPE_LOOP_PREPARE_CHUNKED) == 0) || (loop_step == 0))
+  {
+    device_param->kernel_param.loop_pos = 0;
+    device_param->kernel_param.loop_cnt = iter;
+
+    const int rc = run_kernel (hashcat_ctx, device_param, kern_run, pws_pos, num, false, 0, is_autotune);
+
+    return rc;
+  }
+
+  for (u32 loop_pos = 0; loop_pos < iter; loop_pos += loop_step)
+  {
+    const u32 loop_left = iter - loop_pos;
+
+    device_param->kernel_param.loop_pos = loop_pos;
+    device_param->kernel_param.loop_cnt = MIN (loop_left, loop_step);
+
+    if (run_kernel (hashcat_ctx, device_param, kern_run, pws_pos, num, false, 0, is_autotune) == -1) return -1;
   }
 
   return 0;
@@ -14724,26 +14775,6 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
   const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  if (device_param->is_opencl == true)
-  {
-    // GPU autotune init
-
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_ATINIT], 0, sizeof (cl_mem),   device_param->kernel_params_atinit[0]) == -1) return -1;
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_ATINIT], 1, sizeof (cl_ulong), device_param->kernel_params_atinit[1]) == -1) return -1;
-
-    // GPU utf8 to utf16le init
-
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_UTF8TOUTF16LE], 0, sizeof (cl_mem),   device_param->kernel_params_utf8toutf16le[0]) == -1) return -1;
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_UTF8TOUTF16LE], 1, sizeof (cl_ulong), device_param->kernel_params_utf8toutf16le[1]) == -1) return -1;
-
-    // GPU decompress
-
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_DECOMPRESS], 0, sizeof (cl_mem),   device_param->kernel_params_decompress[0]) == -1) return -1;
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_DECOMPRESS], 1, sizeof (cl_mem),   device_param->kernel_params_decompress[1]) == -1) return -1;
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_DECOMPRESS], 2, sizeof (cl_mem),   device_param->kernel_params_decompress[2]) == -1) return -1;
-    if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_DECOMPRESS], 3, sizeof (cl_ulong), device_param->kernel_params_decompress[3]) == -1) return -1;
-  }
-
   char kernel_name[64] = { 0 };
 
   if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
@@ -14984,9 +15015,11 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
 
       if (device_param->is_opencl == true)
       {
-        for (u32 i = 0; i < 5; i++)
+        // 0 and 1 have no buffer yet and are bound later, a NULL placeholder is refused by clvk
+
+        for (u32 i = 2; i < 5; i++)
         {
-          if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_AMP], i, sizeof (cl_mem), device_param->kernel_params_amp[i]) == -1) return -1;
+          if (opencl_set_kernel_arg_buf (hashcat_ctx, device_param, device_param->opencl_kernel[HC_DEV_KERN_AMP], i, device_param->kernel_params_amp[i]) == -1) return -1;
         }
 
         for (u32 i = 5; i < 6; i++)
@@ -17961,6 +17994,10 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         {
           for (u32 i = 0; i < 3; i++)
           {
+            // no buffer yet, bound later
+
+            if (device_param->kernel_params_mp[i] == NULL) continue;
+
             if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_MP], i, sizeof (cl_mem), device_param->kernel_params_mp[i]) == -1) return -1;
           }
         }
@@ -17981,9 +18018,15 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
         if (device_param->is_opencl == true)
         {
-          for (u32 i = 0; i < 3; i++)
+          // 0 of mp_l has no buffer yet and is bound later
+
+          for (u32 i = 1; i < 3; i++)
           {
             if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_MP_L], i, sizeof (cl_mem), device_param->kernel_params_mp_l[i]) == -1) return -1;
+          }
+
+          for (u32 i = 0; i < 3; i++)
+          {
             if (hc_clSetKernelArg (hashcat_ctx, device_param->opencl_kernel[HC_DEV_KERN_MP_R], i, sizeof (cl_mem), device_param->kernel_params_mp_r[i]) == -1) return -1;
           }
         }
