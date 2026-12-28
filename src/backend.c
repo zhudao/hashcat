@@ -4058,7 +4058,13 @@ static u64 launch_threads_short_batch (const hashconfig_t *hashconfig, const hc_
 
   const u64 spread = CEILDIV (CEILDIV (work_items, processors), native) * native;
 
-  const u64 threads = MIN (MAX (spread, native), kernel_threads);
+  u64 threads = MIN (MAX (spread, native), kernel_threads);
+
+  // a kernel built with a fixed local size still has its minimum as a floor
+  if (threads < device_param->kernel_threads_min)
+  {
+    threads = MIN (device_param->kernel_threads_min, kernel_threads);
+  }
 
   return threads;
 }
@@ -16369,9 +16375,6 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       device_param->kernel_threads_max = MIN (device_param->kernel_threads_max, 64);
       device_param->kernel_threads_min = MIN (device_param->kernel_threads_min, device_param->kernel_threads_max);
-
-      device_param->kernel_loops_max = MIN (device_param->kernel_loops_max, 1024);  // autotune go over ...
-      device_param->kernel_loops_min = MIN (device_param->kernel_loops_min, device_param->kernel_loops_max);
 
       device_param->overtune_unfriendly = true;
     }
